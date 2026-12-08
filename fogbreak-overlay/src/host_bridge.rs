@@ -1008,53 +1008,55 @@ fn boxes_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] <= bx1 && ax1 >= b[0] && a[1] <= by1 && ay1 >= b[1]
 }
 
-fn collect_node_hits(
-    doc: &figcraft_doc::Document,
-    selection: &[NodeId],
+struct NodeHitQuery<'a> {
+    doc: &'a figcraft_doc::Document,
+    selection: &'a [NodeId],
     page_id: NodeId,
-    node_id: NodeId,
     page_rect: [f64; 4],
     query_bbox: [f32; 4],
+}
+
+fn collect_node_hits(
+    q: &NodeHitQuery<'_>,
+    node_id: NodeId,
     depth: usize,
     hits: &mut Vec<HitTarget>,
 ) {
     if depth > 64 || hits.len() >= 128 {
         return;
     }
-    let Some(node) = doc.node(node_id) else {
+    let Some(node) = q.doc.node(node_id) else {
         return;
     };
     if !node.visible {
         return;
     }
-    if node_id != page_id
-        && let Some(wb) = doc.world_bounds(node_id)
+    if node_id != q.page_id
+        && let Some(wb) = q.doc.world_bounds(node_id)
     {
-        let pw = page_rect[2].max(1.0);
-        let ph = page_rect[3].max(1.0);
-        let nx = ((wb.x0 - page_rect[0]) / pw).clamp(0.0, 1.0) as f32;
-        let ny = ((wb.y0 - page_rect[1]) / ph).clamp(0.0, 1.0) as f32;
+        let pw = q.page_rect[2].max(1.0);
+        let ph = q.page_rect[3].max(1.0);
+        let nx = ((wb.x0 - q.page_rect[0]) / pw).clamp(0.0, 1.0) as f32;
+        let ny = ((wb.y0 - q.page_rect[1]) / ph).clamp(0.0, 1.0) as f32;
         let nw = (wb.width() / pw).clamp(0.0, 1.0) as f32;
         let nh = (wb.height() / ph).clamp(0.0, 1.0) as f32;
         let norm = [nx, ny, nw, nh];
-        if boxes_overlap(norm, query_bbox) {
+        if boxes_overlap(norm, q.query_bbox) {
             hits.push(HitTarget {
                 node_id: node_id.0.to_string(),
                 kind: node_kind_label(&node.kind).to_string(),
                 label: node.name.clone(),
                 bounds_norm: norm,
                 metadata: json!({
-                    "selected": selection.contains(&node_id),
+                    "selected": q.selection.contains(&node_id),
                     "locked": node.locked,
-                    "pageId": page_id.0,
+                    "pageId": q.page_id.0,
                 }),
             });
         }
     }
     for &child in &node.children {
-        collect_node_hits(
-            doc, selection, page_id, child, page_rect, query_bbox, depth + 1, hits,
-        );
+        collect_node_hits(q, child, depth + 1, hits);
     }
 }
 
@@ -1071,16 +1073,14 @@ pub fn hit_test_session(
             .page_content_bounds(ds.page)
             .map(|r| [r.x0, r.y0, r.width(), r.height()])
             .unwrap_or([0.0, 0.0, 1024.0, 768.0]);
-        collect_node_hits(
-            &ds.doc,
-            &ds.selection,
-            ds.page,
-            ds.page,
+        let q = NodeHitQuery {
+            doc: &ds.doc,
+            selection: &ds.selection,
+            page_id: ds.page,
             page_rect,
-            bbox_norm,
-            0,
-            &mut hits,
-        );
+            query_bbox: bbox_norm,
+        };
+        collect_node_hits(&q, ds.page, 0, &mut hits);
     }
     HitTestResult {
         engine_id: ENGINE_ID.to_string(),
