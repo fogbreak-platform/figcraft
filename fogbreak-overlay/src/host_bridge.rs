@@ -8,10 +8,13 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
-use figcraft_doc::ExportFormat;
+use figcraft_doc::{ExportFormat, NodeId, NodeKind};
 use figcraft_engine::cmd::file::{export_bytes, file_bytes, fig_bytes, frames_pdf};
 use figcraft_engine::{Session, all_commands, find_command};
 use figcraft_ui_egui::{ControlReply, ControlRequest, FigApp, RequestGate, pending_open};
+use fogbreak_craft_mount::{
+    HitTarget, HitTestBox, HitTestResult, PanelSlice, ReadbackVerifiedReceipt,
+};
 use serde_json::{Value, json};
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::JsValue;
@@ -30,6 +33,7 @@ const POLL_MS: i32 = 16;
 pub struct ExportResult {
     pub name: String,
     pub mime: String,
+    pub format: String,
     pub bytes: Vec<u8>,
 }
 
@@ -97,11 +101,11 @@ fn rpc_key(canvas: &HtmlCanvasElement) -> String {
         .unwrap_or_else(|| DEFAULT_HOST_KEY.to_string())
 }
 
-fn js_from_json(value: &Value) -> JsValue {
+pub fn js_from_json(value: &Value) -> JsValue {
     js_sys::JSON::parse(&value.to_string()).unwrap_or(JsValue::NULL)
 }
 
-fn json_from_js(value: &JsValue) -> Value {
+pub fn json_from_js(value: &JsValue) -> Value {
     if value.is_undefined() || value.is_null() {
         return Value::Null;
     }
@@ -121,6 +125,10 @@ fn dispatch_event(canvas: &HtmlCanvasElement, suffix: &str, detail: &JsValue) {
     }
 }
 
+pub fn emit_lifecycle(canvas: &HtmlCanvasElement, suffix: &str, detail: &Value) {
+    dispatch_event(canvas, suffix, &js_from_json(detail));
+}
+
 pub fn emit_ready(canvas: &HtmlCanvasElement) {
     let detail = js_from_json(&json!({
         "engine": ENGINE_ID,
@@ -136,6 +144,9 @@ pub fn emit_ready(canvas: &HtmlCanvasElement) {
             "open": true,
             "theme": true,
             "io": true,
+            "multiMount": true,
+            "hitTest": true,
+            "readbackReceipt": true,
         }
     }));
     dispatch_event(canvas, "ready", &detail);
@@ -164,12 +175,20 @@ pub fn deliver_save(canvas: &HtmlCanvasElement, name: &str, save_as: bool, bytes
 }
 
 pub fn emit_handoff(canvas: &HtmlCanvasElement, target: &str, payload: Value) {
-    dispatch_event(canvas, "handoff", &js_from_json(&json!({ "target": target, "payload": payload })));
+    dispatch_event(
+        canvas,
+        "handoff",
+        &js_from_json(&json!({ "target": target, "payload": payload })),
+    );
 }
 
 pub fn emit_theme(canvas: &HtmlCanvasElement, dark: bool) {
     let mode = if dark { "dark" } else { "light" };
-    dispatch_event(canvas, "theme", &js_from_json(&json!({ "theme": mode, "dark": dark })));
+    dispatch_event(
+        canvas,
+        "theme",
+        &js_from_json(&json!({ "theme": mode, "dark": dark })),
+    );
 }
 
 fn spec_to_json(spec: &figcraft_engine::CommandSpec) -> Value {
@@ -192,6 +211,11 @@ pub fn describe_command(id: &str) -> Option<Value> {
 }
 
 fn parse_bytes_arg(val: &JsValue) -> Option<Vec<u8>> {
+    if let Some(s) = val.as_string() {
+        return base64::engine::general_purpose::STANDARD
+            .decode(s.trim())
+            .ok();
+    }
     if let Some(u8a) = val.dyn_ref::<js_sys::Uint8Array>() {
         return Some(u8a.to_vec());
     }
@@ -210,6 +234,29 @@ fn parse_bytes_arg(val: &JsValue) -> Option<Vec<u8>> {
     None
 }
 
+fn parse_bytes_from_json(params: &Value) -> Result<Vec<u8>, String> {
+    if let Some(b64) = params.get("base64").and_then(Value::as_str) {
+        return base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|e| format!("invalid base64: {e}"));
+    }
+    let raw = params.get("bytes").or_else(|| params.get("data"));
+    if let Some(Value::String(s)) = raw {
+        return base64::engine::general_purpose::STANDARD
+            .decode(s.trim())
+            .map_err(|e| format!("invalid base64: {e}"));
+    }
+    if let Some(Value::Array(items)) = raw {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let n = item.as_u64().ok_or("byte array element must be numeric")?;
+            out.push(n.min(255) as u8);
+        }
+        return Ok(out);
+    }
+    Err("missing `base64`, `bytes`, or `data` payload".to_string())
+}
+
 fn sanitize_name(name: &str) -> String {
     let leaf = name.trim().rsplit(['/', '\\']).next().unwrap_or("").trim();
     if leaf.is_empty() {
@@ -219,7 +266,19 @@ fn sanitize_name(name: &str) -> String {
     }
 }
 
-fn open_from_js_detail(detail: &JsValue, actions: &ActionQueue, ctx: &egui::Context) -> Result<String, String> {
+fn io_formats_value() -> Value {
+    json!({
+        "open": ["figcraft", "fig", "json", "penpot", "sketch", "svg", "png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff"],
+        "import": ["figcraft", "fig", "json", "penpot", "sketch", "svg", "png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff"],
+        "export": ["figcraft", "fig", "json", "svg", "pdf", "png", "jpg", "webp"]
+    })
+}
+
+fn open_from_js_detail(
+    detail: &JsValue,
+    actions: &ActionQueue,
+    ctx: &egui::Context,
+) -> Result<String, String> {
     let raw_name = js_sys::Reflect::get(detail, &"name".into())
         .ok()
         .and_then(|v| v.as_string())
@@ -230,7 +289,8 @@ fn open_from_js_detail(detail: &JsValue, actions: &ActionQueue, ctx: &egui::Cont
         .filter(|v| !v.is_undefined() && !v.is_null())
         .or_else(|| js_sys::Reflect::get(detail, &"data".into()).ok())
         .ok_or_else(|| "missing `bytes` or `data` payload".to_string())?;
-    let bytes = parse_bytes_arg(&data).ok_or_else(|| "expected Uint8Array, ArrayBuffer, or byte array".to_string())?;
+    let bytes =
+        parse_bytes_arg(&data).ok_or_else(|| "expected Uint8Array, ArrayBuffer, or byte array".to_string())?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_OPEN_BYTES {
         return Err(format!("file exceeds {} MiB host open limit", MAX_OPEN_BYTES >> 20));
     }
@@ -256,7 +316,9 @@ pub fn listen_open_and_theme(host: &HostContext) {
             log::warn!("host open refused: {err}");
         }
     });
-    let _ = host.canvas.add_event_listener_with_callback(&open_event, open_cb.as_ref().unchecked_ref());
+    let _ = host
+        .canvas
+        .add_event_listener_with_callback(&open_event, open_cb.as_ref().unchecked_ref());
     if let Some(win) = web_sys::window() {
         let _ = win.add_event_listener_with_callback(&open_event, open_cb.as_ref().unchecked_ref());
     }
@@ -273,7 +335,9 @@ pub fn listen_open_and_theme(host: &HostContext) {
             }
         }
     });
-    let _ = host.canvas.add_event_listener_with_callback(&theme_event, theme_cb.as_ref().unchecked_ref());
+    let _ = host
+        .canvas
+        .add_event_listener_with_callback(&theme_event, theme_cb.as_ref().unchecked_ref());
     theme_cb.forget();
 }
 
@@ -281,7 +345,12 @@ fn parse_dark_param(v: &Value) -> Option<bool> {
     if let Some(b) = v.get("dark").and_then(Value::as_bool) {
         return Some(b);
     }
-    match v.get("theme").and_then(Value::as_str).map(str::to_ascii_lowercase).as_deref() {
+    match v
+        .get("theme")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
         Some("dark") => Some(true),
         Some("light") => Some(false),
         _ => None,
@@ -311,7 +380,7 @@ impl Drop for WaitingReply {
     }
 }
 
-async fn send_control(host: &HostContext, method: &str, params: Value) -> Value {
+pub async fn send_control(host: &HostContext, method: &str, params: Value) -> Value {
     let (reply, rx) = std::sync::mpsc::channel();
     let id = host.next_id.get().wrapping_add(1);
     host.next_id.set(id);
@@ -324,7 +393,11 @@ async fn send_control(host: &HostContext, method: &str, params: Value) -> Value 
         state: gate.clone(),
     });
     host.ctx.request_repaint();
-    let mut waiting = WaitingReply { rx, gate, done: false };
+    let mut waiting = WaitingReply {
+        rx,
+        gate,
+        done: false,
+    };
     for _ in 0..600 {
         match waiting.rx.try_recv() {
             Ok(ControlReply { result, .. }) => {
@@ -344,7 +417,48 @@ async fn send_control(host: &HostContext, method: &str, params: Value) -> Value 
     json!({ "ok": false, "error": "control request timed out" })
 }
 
-async fn run_request(host: HostContext, method: String, params: Value) -> Value {
+async fn run_io_export_json(host: &HostContext, params: &Value) -> Value {
+    let format = params
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("figcraft")
+        .to_ascii_lowercase();
+    let deliver_save_flag = params
+        .get("deliverSave")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let slot: ExportSlot = Arc::new(Mutex::new(None));
+    host.actions.push(HostAction::Export {
+        format,
+        slot: slot.clone(),
+        deliver_save: deliver_save_flag,
+    });
+    host.ctx.request_repaint();
+    for _ in 0..600 {
+        if let Some(res) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return match res {
+                Ok(exp) => {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&exp.bytes);
+                    json!({
+                        "ok": true,
+                        "result": {
+                            "name": exp.name,
+                            "format": exp.format,
+                            "mimeType": exp.mime,
+                            "bytes": exp.bytes.len(),
+                            "base64": b64,
+                        }
+                    })
+                }
+                Err(err) => json!({ "ok": false, "error": err }),
+            };
+        }
+        sleep(POLL_MS).await;
+    }
+    json!({ "ok": false, "error": "export timed out" })
+}
+
+pub async fn run_request(host: HostContext, method: String, params: Value) -> Value {
     match method.as_str() {
         "theme.get" => {
             let dark = *host.dark_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -358,16 +472,50 @@ async fn run_request(host: HostContext, method: String, params: Value) -> Value 
             host.ctx.request_repaint();
             json!({ "ok": true, "result": { "theme": if dark { "dark" } else { "light" }, "dark": dark } })
         }
-        "ui.commands" | "engine.commands" | "command.list" => {
+        "ui.commands" | "engine.commands" | "command.list" | "commands.list" => {
             json!({ "ok": true, "result": { "commands": all_command_descriptors() } })
         }
-        "command.describe" => {
-            let id = params.get("id").or_else(|| params.get("command")).and_then(Value::as_str).unwrap_or("");
+        "command.describe" | "commands.describe" => {
+            let id = params
+                .get("id")
+                .or_else(|| params.get("command"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
             match describe_command(id) {
                 Some(spec) => json!({ "ok": true, "result": spec }),
                 None => json!({ "ok": false, "error": format!("unknown command {id:?}") }),
             }
         }
+        "io.formats" => json!({ "ok": true, "result": io_formats_value() }),
+        "io.import" => {
+            let name = sanitize_name(
+                params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("design.figcraft"),
+            );
+            let bytes = match parse_bytes_from_json(&params) {
+                Ok(b) => b,
+                Err(err) => return json!({ "ok": false, "error": err }),
+            };
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_OPEN_BYTES {
+                return json!({ "ok": false, "error": "file exceeds size limit" });
+            }
+            let len = bytes.len();
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let res = send_control(
+                &host,
+                "engine.execute",
+                json!({ "command": "file.open", "params": { "name": name, "data": b64 } }),
+            )
+            .await;
+            if res.get("ok").and_then(Value::as_bool) == Some(true) {
+                json!({ "ok": true, "result": { "ok": true, "name": name, "bytes": len, "result": res.get("result").cloned().unwrap_or(Value::Null) } })
+            } else {
+                res
+            }
+        }
+        "io.export" => run_io_export_json(&host, &params).await,
         "ui.state" => send_control(&host, "document.inspect", params).await,
         _ => send_control(&host, &method, params).await,
     }
@@ -399,7 +547,9 @@ fn install_core_methods(obj: &js_sys::Object, host: &HostContext) {
         let h = h.clone();
         let method = m.as_string().unwrap_or_default();
         let params = json_from_js(&p);
-        wasm_bindgen_futures::future_to_promise(async move { Ok(js_from_json(&run_request(h, method, params).await)) })
+        wasm_bindgen_futures::future_to_promise(async move {
+            Ok(js_from_json(&run_request(h, method, params).await))
+        })
     });
 
     for alias in ["execute", "executeCommand"] {
@@ -409,13 +559,20 @@ fn install_core_methods(obj: &js_sys::Object, host: &HostContext) {
             let cmd = c.as_string().unwrap_or_default();
             let params = json_from_js(&p);
             wasm_bindgen_futures::future_to_promise(async move {
-                let res = send_control(&h, "engine.execute", json!({ "command": cmd, "params": params })).await;
+                let res = send_control(
+                    &h,
+                    "engine.execute",
+                    json!({ "command": cmd, "params": params }),
+                )
+                .await;
                 Ok(js_from_json(&res))
             })
         });
     }
 
-    install_sync_fn(obj, "commands", |_, _| js_from_json(&Value::Array(all_command_descriptors())));
+    install_sync_fn(obj, "commands", |_, _| {
+        js_from_json(&Value::Array(all_command_descriptors()))
+    });
 
     install_sync_fn(obj, "listCommands", |q, _| {
         let filter = q.as_string().map(|s| s.to_ascii_lowercase());
@@ -423,8 +580,16 @@ fn install_core_methods(obj: &js_sys::Object, host: &HostContext) {
             .into_iter()
             .filter(|v| {
                 let Some(f) = &filter else { return true };
-                let id = v.get("id").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-                let label = v.get("label").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                let id = v
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let label = v
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 id.contains(f) || label.contains(f)
             })
             .collect();
@@ -444,7 +609,9 @@ fn install_inspect_methods(obj: &js_sys::Object, host: &HostContext) {
             let h = h.clone();
             let params = json_from_js(&p);
             wasm_bindgen_futures::future_to_promise(async move {
-                Ok(js_from_json(&send_control(&h, "document.inspect", params).await))
+                Ok(js_from_json(
+                    &send_control(&h, "document.inspect", params).await,
+                ))
             })
         });
     }
@@ -463,7 +630,9 @@ fn install_inspect_methods(obj: &js_sys::Object, host: &HostContext) {
         let h = h.clone();
         let params = json_from_js(&p);
         wasm_bindgen_futures::future_to_promise(async move {
-            Ok(js_from_json(&send_control(&h, "ui.screenshot", params).await))
+            Ok(js_from_json(
+                &send_control(&h, "ui.screenshot", params).await,
+            ))
         })
     });
 
@@ -505,12 +674,7 @@ fn install_inspect_methods(obj: &js_sys::Object, host: &HostContext) {
 
 fn build_io_object(host: &HostContext) -> js_sys::Object {
     let io_obj = js_sys::Object::new();
-    install_sync_fn(&io_obj, "formats", |_, _| {
-        js_from_json(&json!({
-            "open": ["figcraft", "fig", "json", "penpot", "sketch", "svg", "png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff"],
-            "export": ["figcraft", "fig", "json", "svg", "pdf", "png", "jpg", "webp"]
-        }))
-    });
+    install_sync_fn(&io_obj, "formats", |_, _| js_from_json(&io_formats_value()));
 
     let h = host.clone();
     install_async_fn(&io_obj, "import", move |name_val, bytes_val| {
@@ -519,13 +683,22 @@ fn build_io_object(host: &HostContext) -> js_sys::Object {
         let parsed = parse_bytes_arg(&bytes_val);
         wasm_bindgen_futures::future_to_promise(async move {
             let Some(bytes) = parsed else {
-                return Ok(js_from_json(&json!({ "ok": false, "error": "expected Uint8Array or ArrayBuffer" })));
+                return Ok(js_from_json(
+                    &json!({ "ok": false, "error": "expected Uint8Array, ArrayBuffer, or base64" }),
+                ));
             };
             if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_OPEN_BYTES {
-                return Ok(js_from_json(&json!({ "ok": false, "error": "file exceeds size limit" })));
+                return Ok(js_from_json(
+                    &json!({ "ok": false, "error": "file exceeds size limit" }),
+                ));
             }
             let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-            let res = send_control(&h, "engine.execute", json!({ "command": "file.open", "params": { "name": name, "data": data } })).await;
+            let res = send_control(
+                &h,
+                "engine.execute",
+                json!({ "command": "file.open", "params": { "name": name, "data": data } }),
+            )
+            .await;
             Ok(js_from_json(&res))
         })
     });
@@ -534,8 +707,15 @@ fn build_io_object(host: &HostContext) -> js_sys::Object {
     install_async_fn(&io_obj, "export", move |opts_val, _| {
         let h = h.clone();
         let opts = json_from_js(&opts_val);
-        let format = opts.get("format").and_then(Value::as_str).unwrap_or("figcraft").to_ascii_lowercase();
-        let deliver_save_flag = opts.get("deliverSave").and_then(Value::as_bool).unwrap_or(false);
+        let format = opts
+            .get("format")
+            .and_then(Value::as_str)
+            .unwrap_or("figcraft")
+            .to_ascii_lowercase();
+        let deliver_save_flag = opts
+            .get("deliverSave")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let slot: ExportSlot = Arc::new(Mutex::new(None));
         h.actions.push(HostAction::Export {
             format,
@@ -553,6 +733,8 @@ fn build_io_object(host: &HostContext) -> js_sys::Object {
                             let _ = js_sys::Reflect::set(&out, &"ok".into(), &true.into());
                             let _ = js_sys::Reflect::set(&out, &"name".into(), &exp.name.into());
                             let _ = js_sys::Reflect::set(&out, &"mime".into(), &exp.mime.into());
+                            let _ =
+                                js_sys::Reflect::set(&out, &"format".into(), &exp.format.into());
                             let _ = js_sys::Reflect::set(&out, &"bytes".into(), &arr);
                             let _ = js_sys::Reflect::set(&out, &"data".into(), &arr);
                             Ok(out.into())
@@ -562,25 +744,34 @@ fn build_io_object(host: &HostContext) -> js_sys::Object {
                 }
                 sleep(POLL_MS).await;
             }
-            Ok(js_from_json(&json!({ "ok": false, "error": "export timed out" })))
+            Ok(js_from_json(
+                &json!({ "ok": false, "error": "export timed out" }),
+            ))
         })
     });
     io_obj
 }
 
-pub fn install_host_rpc(host: &HostContext) {
-    let Some(win) = web_sys::window() else { return };
-    let key = rpc_key(&host.canvas);
+pub fn build_host_rpc_object(host: &HostContext) -> js_sys::Object {
     let obj = js_sys::Object::new();
     install_core_methods(&obj, host);
     install_inspect_methods(&obj, host);
     let io_obj = build_io_object(host);
     let _ = js_sys::Reflect::set(&obj, &"io".into(), &io_obj);
     let _ = js_sys::Reflect::set(&obj, &"engine".into(), &ENGINE_ID.into());
-    let _ = js_sys::Reflect::set(&win, &key.into(), &obj);
+    obj
 }
 
-fn export_targets(session: &Session) -> Result<Vec<figcraft_doc::NodeId>, String> {
+pub fn install_host_rpc(host: &HostContext) -> js_sys::Object {
+    let obj = build_host_rpc_object(host);
+    if let Some(win) = web_sys::window() {
+        let key = rpc_key(&host.canvas);
+        let _ = js_sys::Reflect::set(&win, &key.into(), &obj);
+    }
+    obj
+}
+
+fn export_targets(session: &Session) -> Result<Vec<NodeId>, String> {
     let ds = session.ds().map_err(|e| e.to_string())?;
     if !ds.selection.is_empty() {
         return Ok(ds.selection.clone());
@@ -607,43 +798,93 @@ fn export_active_document(session: &Session, format: &str) -> Result<ExportResul
         "json" => {
             let v = figcraft_format::to_json(&ds.doc).map_err(|e| e.to_string())?;
             let bytes = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
-            Ok(ExportResult { name: format!("{stem}.json"), mime: "application/json".into(), bytes })
+            Ok(ExportResult {
+                name: format!("{stem}.json"),
+                mime: "application/json".into(),
+                format: "json".into(),
+                bytes,
+            })
         }
         "fig" => {
             let (bytes, _) = fig_bytes(&ds.doc).map_err(|e| e.to_string())?;
-            Ok(ExportResult { name: format!("{stem}.fig"), mime: "application/octet-stream".into(), bytes })
+            Ok(ExportResult {
+                name: format!("{stem}.fig"),
+                mime: "application/octet-stream".into(),
+                format: "fig".into(),
+                bytes,
+            })
         }
         "svg" => {
             let ids = export_targets(session)?;
-            let bytes = export_bytes(&ds.doc, &ids, ExportFormat::Svg, 1.0).map_err(|e| e.to_string())?;
-            Ok(ExportResult { name: format!("{stem}.svg"), mime: "image/svg+xml".into(), bytes })
+            let bytes =
+                export_bytes(&ds.doc, &ids, ExportFormat::Svg, 1.0).map_err(|e| e.to_string())?;
+            Ok(ExportResult {
+                name: format!("{stem}.svg"),
+                mime: "image/svg+xml".into(),
+                format: "svg".into(),
+                bytes,
+            })
         }
         "pdf" => {
             if let Ok((bytes, _)) = frames_pdf(&ds.doc, ds.page, &Default::default()) {
-                return Ok(ExportResult { name: format!("{stem}.pdf"), mime: "application/pdf".into(), bytes });
+                return Ok(ExportResult {
+                    name: format!("{stem}.pdf"),
+                    mime: "application/pdf".into(),
+                    format: "pdf".into(),
+                    bytes,
+                });
             }
             let ids = export_targets(session)?;
-            let bytes = export_bytes(&ds.doc, &ids, ExportFormat::Pdf, 1.0).map_err(|e| e.to_string())?;
-            Ok(ExportResult { name: format!("{stem}.pdf"), mime: "application/pdf".into(), bytes })
+            let bytes =
+                export_bytes(&ds.doc, &ids, ExportFormat::Pdf, 1.0).map_err(|e| e.to_string())?;
+            Ok(ExportResult {
+                name: format!("{stem}.pdf"),
+                mime: "application/pdf".into(),
+                format: "pdf".into(),
+                bytes,
+            })
         }
         "png" => {
             let ids = export_targets(session)?;
-            let bytes = export_bytes(&ds.doc, &ids, ExportFormat::Png, 2.0).map_err(|e| e.to_string())?;
-            Ok(ExportResult { name: format!("{stem}.png"), mime: "image/png".into(), bytes })
+            let bytes =
+                export_bytes(&ds.doc, &ids, ExportFormat::Png, 2.0).map_err(|e| e.to_string())?;
+            Ok(ExportResult {
+                name: format!("{stem}.png"),
+                mime: "image/png".into(),
+                format: "png".into(),
+                bytes,
+            })
         }
         "jpg" | "jpeg" => {
             let ids = export_targets(session)?;
-            let bytes = export_bytes(&ds.doc, &ids, ExportFormat::Jpg, 2.0).map_err(|e| e.to_string())?;
-            Ok(ExportResult { name: format!("{stem}.jpg"), mime: "image/jpeg".into(), bytes })
+            let bytes =
+                export_bytes(&ds.doc, &ids, ExportFormat::Jpg, 2.0).map_err(|e| e.to_string())?;
+            Ok(ExportResult {
+                name: format!("{stem}.jpg"),
+                mime: "image/jpeg".into(),
+                format: "jpg".into(),
+                bytes,
+            })
         }
         "webp" => {
             let ids = export_targets(session)?;
-            let bytes = export_bytes(&ds.doc, &ids, ExportFormat::Webp, 2.0).map_err(|e| e.to_string())?;
-            Ok(ExportResult { name: format!("{stem}.webp"), mime: "image/webp".into(), bytes })
+            let bytes =
+                export_bytes(&ds.doc, &ids, ExportFormat::Webp, 2.0).map_err(|e| e.to_string())?;
+            Ok(ExportResult {
+                name: format!("{stem}.webp"),
+                mime: "image/webp".into(),
+                format: "webp".into(),
+                bytes,
+            })
         }
         _ => {
             let bytes = file_bytes(ds).map_err(|e| e.to_string())?;
-            Ok(ExportResult { name: format!("{stem}.figcraft"), mime: "application/zip".into(), bytes })
+            Ok(ExportResult {
+                name: format!("{stem}.figcraft"),
+                mime: "application/zip".into(),
+                format: "figcraft".into(),
+                bytes,
+            })
         }
     }
 }
@@ -674,15 +915,294 @@ pub fn process_actions(
                     read: Some(read),
                 });
             }
-            HostAction::Export { format, slot, deliver_save: do_save } => {
+            HostAction::Export {
+                format,
+                slot,
+                deliver_save: do_save,
+            } => {
                 let res = export_active_document(&fig.session, &format);
-                if do_save
-                    && let Ok(exp) = &res
-                {
+                if do_save && let Ok(exp) = &res {
                     deliver_save(canvas, &exp.name, false, &exp.bytes);
                 }
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
             }
         }
     }
+}
+
+pub fn parse_hit_test_box(params: &Value, default_slice: PanelSlice) -> HitTestBox {
+    let box_obj = params.get("bbox").unwrap_or(params);
+    let x = box_obj
+        .get("x")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let y = box_obj
+        .get("y")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let width = box_obj
+        .get("width")
+        .or_else(|| box_obj.get("w"))
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+    let height = box_obj
+        .get("height")
+        .or_else(|| box_obj.get("h"))
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+    let viewport_id = params
+        .get("viewportId")
+        .or_else(|| params.get("viewport_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let panel_slice = params
+        .get("panelSlice")
+        .or_else(|| params.get("panel_slice"))
+        .and_then(Value::as_str)
+        .and_then(PanelSlice::parse)
+        .or(Some(default_slice));
+    HitTestBox {
+        x,
+        y,
+        width,
+        height,
+        viewport_id,
+        panel_slice,
+    }
+}
+
+fn node_kind_label(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Page { .. } => "page",
+        NodeKind::Frame => "frame",
+        NodeKind::Group => "group",
+        NodeKind::Section { .. } => "section",
+        NodeKind::Rectangle => "rectangle",
+        NodeKind::Ellipse { .. } => "ellipse",
+        NodeKind::Polygon { .. } => "polygon",
+        NodeKind::Star { .. } => "star",
+        NodeKind::Line => "line",
+        NodeKind::Vector { .. } => "vector",
+        NodeKind::Text(_) => "text",
+        NodeKind::BooleanOp { .. } => "boolean_op",
+        NodeKind::Component { .. } => "component",
+        NodeKind::ComponentSet { .. } => "component_set",
+        NodeKind::Instance { .. } => "instance",
+        NodeKind::Slice => "slice",
+    }
+}
+
+fn boxes_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    let ax1 = a[0] + a[2];
+    let ay1 = a[1] + a[3];
+    let bx1 = b[0] + b[2];
+    let by1 = b[1] + b[3];
+    a[0] <= bx1 && ax1 >= b[0] && a[1] <= by1 && ay1 >= b[1]
+}
+
+fn collect_node_hits(
+    doc: &figcraft_doc::Document,
+    selection: &[NodeId],
+    page_id: NodeId,
+    node_id: NodeId,
+    page_rect: [f64; 4],
+    query_bbox: [f32; 4],
+    depth: usize,
+    hits: &mut Vec<HitTarget>,
+) {
+    if depth > 64 || hits.len() >= 128 {
+        return;
+    }
+    let Some(node) = doc.node(node_id) else {
+        return;
+    };
+    if !node.visible {
+        return;
+    }
+    if node_id != page_id
+        && let Some(wb) = doc.world_bounds(node_id)
+    {
+        let pw = page_rect[2].max(1.0);
+        let ph = page_rect[3].max(1.0);
+        let nx = ((wb.x0 - page_rect[0]) / pw).clamp(0.0, 1.0) as f32;
+        let ny = ((wb.y0 - page_rect[1]) / ph).clamp(0.0, 1.0) as f32;
+        let nw = (wb.width() / pw).clamp(0.0, 1.0) as f32;
+        let nh = (wb.height() / ph).clamp(0.0, 1.0) as f32;
+        let norm = [nx, ny, nw, nh];
+        if boxes_overlap(norm, query_bbox) {
+            hits.push(HitTarget {
+                node_id: node_id.0.to_string(),
+                kind: node_kind_label(&node.kind).to_string(),
+                label: node.name.clone(),
+                bounds_norm: norm,
+                metadata: json!({
+                    "selected": selection.contains(&node_id),
+                    "locked": node.locked,
+                    "pageId": page_id.0,
+                }),
+            });
+        }
+    }
+    for &child in &node.children {
+        collect_node_hits(
+            doc, selection, page_id, child, page_rect, query_bbox, depth + 1, hits,
+        );
+    }
+}
+
+pub fn hit_test_session(
+    session: &Session,
+    panel_slice: PanelSlice,
+    query: &HitTestBox,
+) -> HitTestResult {
+    let bbox_norm = [query.x, query.y, query.width, query.height];
+    let mut hits = Vec::new();
+    if let Ok(ds) = session.ds() {
+        let page_rect = ds
+            .doc
+            .page_content_bounds(ds.page)
+            .map(|r| [r.x0, r.y0, r.width(), r.height()])
+            .unwrap_or([0.0, 0.0, 1024.0, 768.0]);
+        collect_node_hits(
+            &ds.doc,
+            &ds.selection,
+            ds.page,
+            ds.page,
+            page_rect,
+            bbox_norm,
+            0,
+            &mut hits,
+        );
+    }
+    HitTestResult {
+        engine_id: ENGINE_ID.to_string(),
+        panel_slice: query.panel_slice.unwrap_or(panel_slice),
+        bbox_norm,
+        hits,
+    }
+}
+
+pub fn build_readback_receipt(
+    session: &Session,
+    verb: &str,
+    is_home: bool,
+) -> ReadbackVerifiedReceipt {
+    let mut failing = Vec::new();
+    let mut revision = 0u64;
+    let mut digest_seed = format!("{ENGINE_ID}:{verb}:home={is_home}");
+    match session.ds() {
+        Ok(ds) => {
+            revision = ds.revision;
+            if !ds.doc.pages.contains(&ds.page) {
+                failing.push("active_page_missing".to_string());
+            }
+            if ds.doc.node(ds.page).is_none() {
+                failing.push("active_page_node_missing".to_string());
+            }
+            if ds.selection.iter().any(|id| ds.doc.node(*id).is_none()) {
+                failing.push("dangling_selection_node".to_string());
+            }
+            digest_seed.push_str(&format!(
+                ":rev={}:page={}:nodes={}:sel={}",
+                ds.revision,
+                ds.page.0,
+                ds.doc.nodes.len(),
+                ds.selection.len()
+            ));
+        }
+        Err(_) => {
+            if !is_home && matches!(verb, "edit" | "export" | "save" | "check") {
+                failing.push("no_active_document".to_string());
+            }
+        }
+    }
+    let checksum_sha256 = Some(sha256_hex(digest_seed.as_bytes()));
+    ReadbackVerifiedReceipt {
+        verb: verb.to_string(),
+        engine_id: ENGINE_ID.to_string(),
+        verified: failing.is_empty(),
+        failing_invariants: failing,
+        revision,
+        checksum_sha256,
+    }
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let b = i * 4;
+            w[i] = u32::from_be_bytes([chunk[b], chunk[b + 1], chunk[b + 2], chunk[b + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        let vals = [a, b, c, d, e, f, g, hh];
+        for (dst, add) in h.iter_mut().zip(vals) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{word:08x}");
+    }
+    out
 }

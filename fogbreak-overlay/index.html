@@ -7,17 +7,17 @@
   <link data-trunk rel="rust" href="Cargo.toml" data-bin="fogbreak-fig" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --enable-multivalue --enable-simd" data-weak-refs />
   <style>
     :root {
-      --bg-canvas: #F7FAFC;
+      --bg-canvas: #E8EEF3;
       --bg-panel: #FFFFFF;
-      --text-primary: #111821;
+      --text-primary: #18222F;
       --text-muted: #526275;
       --accent: #087F9C;
       --border: #CBD5E1;
     }
     :root[data-theme="dark"] {
-      --bg-canvas: #111821;
-      --bg-panel: #1A2431;
-      --text-primary: #F7FAFC;
+      --bg-canvas: #18222F;
+      --bg-panel: #1F2B3A;
+      --text-primary: #E8EEF3;
       --text-muted: #94A3B8;
       --accent: #087F9C;
       --border: #2B394B;
@@ -31,7 +31,8 @@
       overscroll-behavior: none;
       background: var(--bg-canvas);
       color: var(--text-primary);
-      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+      font-family: "Geist", -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+      font-size: 12px;
     }
     canvas#fogbreak_canvas {
       position: absolute;
