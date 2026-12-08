@@ -143,6 +143,7 @@ async fn ensure_existing_wgpu(
             power_preference: eframe::wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
+            ..Default::default()
         })
         .await
         .map_err(|e| format!("failed to request wgpu adapter: {e}"))?;
