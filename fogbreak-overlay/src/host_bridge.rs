@@ -1114,7 +1114,7 @@ pub fn build_readback_receipt(
                 ":rev={}:page={}:nodes={}:sel={}",
                 ds.revision,
                 ds.page.0,
-                ds.doc.nodes.len(),
+                ds.doc.nodes().count(),
                 ds.selection.len()
             ));
         }

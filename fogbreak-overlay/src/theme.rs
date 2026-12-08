@@ -114,7 +114,7 @@ pub fn apply_palette(ctx: &Context, dark: bool) {
     visuals.widgets.open.fg_stroke = Stroke::new(1.0, dim);
     ctx.set_visuals(visuals);
 
-    ctx.style_mut(|style| {
+    ctx.all_styles_mut(|style| {
         for font_id in style.text_styles.values_mut() {
             font_id.size = clamp_font_size(font_id.size);
         }

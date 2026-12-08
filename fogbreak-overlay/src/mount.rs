@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use figcraft_engine::Session;
-use figcraft_ui_egui::{ControlRequest, FigApp, LeftTab, Services, TitleBar};
+use figcraft_ui_egui::{ControlRequest, FigApp, LeftTab, MobilePanel, RightTab, Services, TitleBar};
 use fogbreak_craft_mount::{
     HitTestBox, HitTestResult, MountHandleRecord, MountOptions, MountRegistry, PanelSlice,
     REQUIRES_COOP_COEP, ReadbackVerifiedReceipt, SliceApp, ViewportInputMap, WgpuSetupMode,
@@ -402,49 +402,38 @@ impl eframe::App for FigSliceApp {
                         }
                     });
             }
-            PanelSlice::Layers => {
-                figcraft_ui_egui::control::drain(&mut state.fig, &ctx);
+            PanelSlice::Layers | PanelSlice::Outliner => {
+                let prev_tab = state.fig.ui.left_tab;
+                let prev_pages = state.fig.ui.pages_open;
+                let prev_collapsed = state.fig.ui.left_collapsed;
+                let prev_mobile = state.fig.ui.mobile_panel;
+                let prev_width = state.fig.ui.left_width;
                 state.fig.ui.left_tab = LeftTab::File;
+                state.fig.ui.pages_open = matches!(slice, PanelSlice::Outliner);
                 state.fig.ui.left_collapsed = false;
-                let bg = if dark {
-                    theme::MONTEREY_SHALE
-                } else {
-                    theme::CARMEL_STONE
-                };
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(bg))
-                    .show(ui, |ui| {
-                        figcraft_ui_egui::panels::layers::left_panel(&mut state.fig, ui);
-                    });
-            }
-            PanelSlice::Outliner => {
-                figcraft_ui_egui::control::drain(&mut state.fig, &ctx);
-                state.fig.ui.left_tab = LeftTab::File;
-                state.fig.ui.pages_open = true;
-                state.fig.ui.left_collapsed = false;
-                let bg = if dark {
-                    theme::MONTEREY_SHALE
-                } else {
-                    theme::CARMEL_STONE
-                };
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(bg))
-                    .show(ui, |ui| {
-                        figcraft_ui_egui::panels::layers::left_panel(&mut state.fig, ui);
-                    });
+                state.fig.ui.mobile_panel = Some(MobilePanel::Left);
+                state.fig.ui.left_width = ui.available_width().clamp(200.0, 560.0);
+                state.fig.ui(ui);
+                state.fig.ui.left_tab = prev_tab;
+                state.fig.ui.pages_open = prev_pages;
+                state.fig.ui.left_collapsed = prev_collapsed;
+                state.fig.ui.mobile_panel = prev_mobile;
+                state.fig.ui.left_width = prev_width;
             }
             PanelSlice::Inspector => {
-                figcraft_ui_egui::control::drain(&mut state.fig, &ctx);
-                let bg = if dark {
-                    theme::MONTEREY_SHALE
-                } else {
-                    theme::CARMEL_STONE
-                };
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(bg))
-                    .show(ui, |ui| {
-                        figcraft_ui_egui::panels::right::right_panel(&mut state.fig, ui);
-                    });
+                let prev_tab = state.fig.ui.right_tab;
+                let prev_collapsed = state.fig.ui.left_collapsed;
+                let prev_mobile = state.fig.ui.mobile_panel;
+                let prev_width = state.fig.ui.right_width;
+                state.fig.ui.right_tab = RightTab::Design;
+                state.fig.ui.left_collapsed = true;
+                state.fig.ui.mobile_panel = Some(MobilePanel::Right);
+                state.fig.ui.right_width = ui.available_width().clamp(200.0, 560.0);
+                state.fig.ui(ui);
+                state.fig.ui.right_tab = prev_tab;
+                state.fig.ui.left_collapsed = prev_collapsed;
+                state.fig.ui.mobile_panel = prev_mobile;
+                state.fig.ui.right_width = prev_width;
             }
             PanelSlice::Toolbar => {
                 figcraft_ui_egui::control::drain(&mut state.fig, &ctx);
@@ -764,7 +753,7 @@ fn build_mount_handle(
         let entry_c = entry.clone();
         let handle_c = handle.clone();
         let shared_c = shared.clone();
-        let cb = Closure::<dyn FnMut(JsValue) -> js_sys::Promise>::new(move |canvas_arg| {
+        let cb = Closure::<dyn FnMut(JsValue) -> js_sys::Promise>::new(move |canvas_arg: JsValue| {
             let h_id = h_id.clone();
             let entry_c = entry_c.clone();
             let handle_c = handle_c.clone();
