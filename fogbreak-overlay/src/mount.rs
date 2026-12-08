@@ -813,7 +813,7 @@ fn build_mount_handle(
         let h_id = handle_id.clone();
         let entry_c = entry.clone();
         let ctx_c = host_ctx.ctx.clone();
-        let cb = Closure::<dyn FnMut(JsValue, JsValue, JsValue)>::new(move |w, h, dpr| {
+        let cb = Closure::<dyn FnMut(JsValue, JsValue, JsValue)>::new(move |w: JsValue, h: JsValue, dpr: JsValue| {
             let width = w.as_f64().unwrap_or(0.0).max(1.0) as f32;
             let height = h.as_f64().unwrap_or(0.0).max(1.0) as f32;
             let pixel_ratio = dpr.as_f64().unwrap_or(1.0).max(0.5) as f32;
@@ -841,7 +841,7 @@ fn build_mount_handle(
         let entry_c = entry.clone();
         let handle_c = handle.clone();
         let ctx_c = host_ctx.ctx.clone();
-        let cb = Closure::<dyn FnMut(JsValue)>::new(move |slice_val| {
+        let cb = Closure::<dyn FnMut(JsValue)>::new(move |slice_val: JsValue| {
             let raw = slice_val.as_string().unwrap_or_default();
             if let Some(slice) = PanelSlice::parse(&raw) {
                 REGISTRY.with(|r| {
@@ -874,7 +874,7 @@ fn build_mount_handle(
     {
         let h_ctx = host_ctx.clone();
         let cb = Closure::<dyn FnMut(JsValue, JsValue) -> js_sys::Promise>::new(
-            move |cmd_val, params_val| {
+            move |cmd_val: JsValue, params_val: JsValue| {
                 let h_ctx = h_ctx.clone();
                 let cmd = cmd_val.as_string().unwrap_or_default();
                 let params = host_bridge::json_from_js(&params_val);
@@ -899,7 +899,7 @@ fn build_mount_handle(
         let shared_c = shared.clone();
         let entry_c = entry.clone();
         let cb = Closure::<dyn FnMut(JsValue, JsValue) -> js_sys::Promise>::new(
-            move |method_val, params_val| {
+            move |method_val: JsValue, params_val: JsValue| {
                 let h_ctx = h_ctx.clone();
                 let shared_c = shared_c.clone();
                 let entry_c = entry_c.clone();
